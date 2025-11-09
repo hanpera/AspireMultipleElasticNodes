@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="TestElastic.ApiService/TestElastic.ApiService.csproj" />
+  <Project Path="TestElastic.AppHost/TestElastic.AppHost.csproj" />
+  <Project Path="TestElastic.ServiceDefaults/TestElastic.ServiceDefaults.csproj" />
+  <Project Path="TestElastic.Web/TestElastic.Web.csproj" />
+</Solution>
