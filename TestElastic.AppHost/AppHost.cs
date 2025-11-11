@@ -26,7 +26,9 @@ var kibana = builder.AddContainer("kibana", "docker.elastic.co/kibana/kibana")
     .WithEnvironment("ELASTICSEARCH_HOSTS", "[\"http://elasticsearch-node1:9200\",\"http://elasticsearch-node2:9200\"]")
     .WithHttpEndpoint(targetPort: 5601)
     .WithReference(elasticsearchNode1)
-    .WithReference(elasticsearchNode2);
+    .WaitFor(elasticsearchNode1)
+    .WithReference(elasticsearchNode2)
+    .WaitFor(elasticsearchNode2);
 
 var apiService = builder.AddProject<Projects.TestElastic_ApiService>("apiservice")
     .WithHttpHealthCheck("/health")

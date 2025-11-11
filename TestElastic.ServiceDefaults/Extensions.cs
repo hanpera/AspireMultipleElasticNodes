@@ -21,7 +21,7 @@ public static class Extensions
     private const string HealthEndpointPath = "/health";
     private const string AlivenessEndpointPath = "/alive";
 
-    public static TBuilder AddServiceDefaults<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
+    public static T AddServiceDefaults<T>(this T builder) where T : IHostApplicationBuilder
     {
         builder.ConfigureOpenTelemetry();
 
@@ -47,7 +47,7 @@ public static class Extensions
         return builder;
     }
 
-    public static TBuilder ConfigureOpenTelemetry<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
+    public static T ConfigureOpenTelemetry<T>(this T builder) where T : IHostApplicationBuilder
     {
         builder.Logging.AddOpenTelemetry(logging =>
         {
@@ -81,7 +81,7 @@ public static class Extensions
         return builder;
     }
 
-    private static TBuilder AddOpenTelemetryExporters<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
+    private static T AddOpenTelemetryExporters<T>(this T builder) where T : IHostApplicationBuilder
     {
         var useOtlpExporter = !string.IsNullOrWhiteSpace(builder.Configuration["OTEL_EXPORTER_OTLP_ENDPOINT"]);
 
@@ -100,7 +100,7 @@ public static class Extensions
         return builder;
     }
 
-    public static TBuilder AddDefaultHealthChecks<TBuilder>(this TBuilder builder) where TBuilder : IHostApplicationBuilder
+    public static T AddDefaultHealthChecks<T>(this T builder) where T : IHostApplicationBuilder
     {
         builder.Services.AddHealthChecks()
             // Add a default liveness check to ensure app is responsive
@@ -110,26 +110,44 @@ public static class Extensions
     }
 
     /// <summary>
-    /// Adds Elasticsearch client with OpenTelemetry instrumentation.
-    /// The Elasticsearch connection string is automatically configured via Aspire service references.
+    /// Adds Elasticsearch client with optional health check.
+    /// Uses connection string from configuration injected via Aspire reference.
     /// </summary>
-    public static TBuilder AddElasticsearchClient<TBuilder>(this TBuilder builder, string connectionName = "elasticsearch") where TBuilder : IHostApplicationBuilder
+    public static T AddElasticsearchClient<T>(this T builder, string connectionName = "elasticsearch", bool includeHealthCheck = true) where T : IHostApplicationBuilder
     {
         // Register Elasticsearch client as singleton
         builder.Services.AddSingleton<ElasticsearchClient>(sp =>
         {
             var config = sp.GetRequiredService<IConfiguration>();
-            var connectionString = config.GetConnectionString(connectionName) ?? "http://localhost:9200";
+            var logger = sp.GetRequiredService<ILogger<ElasticsearchClient>>();
+            
+            // Try to get connection string from configuration
+            var connectionString = config.GetConnectionString(connectionName);
+            
+            if (string.IsNullOrEmpty(connectionString))
+            {
+                logger.LogWarning("Elasticsearch connection string '{ConnectionName}' not found in configuration. Using default localhost:9200", connectionName);
+                connectionString = "http://localhost:9200";
+            }
+            else
+            {
+                logger.LogInformation("Elasticsearch client configured with endpoint: {Endpoint}", connectionString);
+            }
+            
             var uri = new Uri(connectionString);
             return new ElasticsearchClient(uri);
         });
 
-        // Add Elasticsearch health check
-        builder.Services.AddHealthChecks().AddTypeActivatedCheck<ElasticsearchHealthCheck>(
-            "elasticsearch",
-            failureStatus: HealthStatus.Unhealthy,
-            tags: ["elasticsearch"]
-        );
+        // Add optional Elasticsearch health check
+        if (includeHealthCheck)
+        {
+            builder.Services.AddHealthChecks().AddTypeActivatedCheck<ElasticsearchHealthCheck>(
+                "elasticsearch",
+                failureStatus: HealthStatus.Degraded, // Use Degraded instead of Unhealthy to allow startup
+                timeout: TimeSpan.FromSeconds(5),
+                tags: ["elasticsearch"]
+            );
+        }
 
         return builder;
     }
@@ -155,26 +173,32 @@ public static class Extensions
 }
 
 /// <summary>
-/// Health check implementation for Elasticsearch cluster.
+/// Health check implementation for Elasticsearch cluster with resilience.
 /// </summary>
 public class ElasticsearchHealthCheck : IHealthCheck
 {
     private readonly ElasticsearchClient _client;
+    private readonly ILogger<ElasticsearchHealthCheck> _logger;
 
-    public ElasticsearchHealthCheck(ElasticsearchClient client)
+    public ElasticsearchHealthCheck(ElasticsearchClient client, ILogger<ElasticsearchHealthCheck> logger)
     {
         _client = client;
+        _logger = logger;
     }
 
     public async Task<HealthCheckResult> CheckHealthAsync(HealthCheckContext context, CancellationToken cancellationToken = default)
     {
         try
         {
-            var healthResponse = await _client.Cluster.HealthAsync(cancellationToken: cancellationToken);
+            using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            cts.CancelAfter(TimeSpan.FromSeconds(4)); // 4 second timeout
+
+            var healthResponse = await _client.Cluster.HealthAsync(cancellationToken: cts.Token);
             
             if (!healthResponse.IsValidResponse)
             {
-                return HealthCheckResult.Unhealthy("Elasticsearch cluster health check failed");
+                _logger.LogWarning("Elasticsearch cluster health check failed: Invalid response");
+                return HealthCheckResult.Degraded("Elasticsearch cluster health check failed - invalid response");
             }
 
             // Get the cluster health status - convert enum to string
@@ -185,12 +209,18 @@ public class ElasticsearchHealthCheck : IHealthCheck
                 "green" => HealthCheckResult.Healthy("Elasticsearch cluster is healthy (green)"),
                 "yellow" => HealthCheckResult.Degraded("Elasticsearch cluster is degraded (yellow)"),
                 "red" => HealthCheckResult.Unhealthy("Elasticsearch cluster is unhealthy (red)"),
-                _ => HealthCheckResult.Unhealthy($"Unknown Elasticsearch cluster status: {statusValue}")
+                _ => HealthCheckResult.Degraded($"Elasticsearch cluster status: {statusValue}")
             };
+        }
+        catch (OperationCanceledException)
+        {
+            _logger.LogWarning("Elasticsearch health check timed out after 4 seconds");
+            return HealthCheckResult.Degraded("Elasticsearch health check timed out");
         }
         catch (Exception ex)
         {
-            return HealthCheckResult.Unhealthy($"Elasticsearch connection failed: {ex.Message}", ex);
+            _logger.LogWarning(ex, "Elasticsearch health check failed with exception: {Message}", ex.Message);
+            return HealthCheckResult.Degraded($"Elasticsearch connection check: {ex.Message}");
         }
     }
 }

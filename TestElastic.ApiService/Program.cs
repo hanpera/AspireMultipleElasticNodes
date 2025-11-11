@@ -1,17 +1,16 @@
 using Elastic.Clients.Elasticsearch;
+using Microsoft.Extensions.Hosting;
 
 var builder = WebApplication.CreateBuilder(args);
 
 // Add service defaults & Aspire client integrations.
-builder.AddServiceDefaults();
+((IHostApplicationBuilder)builder).AddServiceDefaults();
 
-// Add Elasticsearch client with OpenTelemetry instrumentation
-builder.AddElasticsearchClient();
+// Add Elasticsearch client with health check (degraded status allows startup)
+((IHostApplicationBuilder)builder).AddElasticsearchClient(includeHealthCheck: true);
 
 // Add services to the container.
 builder.Services.AddProblemDetails();
-
-// Learn more about configuring OpenAPI at https://aka.ms/aspnet/openapi
 builder.Services.AddOpenApi();
 
 var app = builder.Build();
@@ -26,18 +25,18 @@ if (app.Environment.IsDevelopment())
 
 string[] summaries = ["Freezing", "Bracing", "Chilly", "Cool", "Mild", "Warm", "Balmy", "Hot", "Sweltering", "Scorching"];
 
-app.MapGet("/weatherforecast", async (ElasticsearchClient elasticsearchClient) =>
+app.MapGet("/weatherforecast", async (ElasticsearchClient elasticsearchClient, ILogger<Program> logger) =>
 {
     // Example: Query Elasticsearch as part of the request
     try
     {
         var health = await elasticsearchClient.Cluster.HealthAsync();
         var clusterStatus = health.Status;
+        logger.LogInformation("Elasticsearch cluster health: {Status}", clusterStatus);
     }
     catch (Exception ex)
     {
-        // Log exception - OpenTelemetry will capture this
-        Console.WriteLine($"Elasticsearch error: {ex.Message}");
+        logger.LogWarning(ex, "Failed to query Elasticsearch: {Message}", ex.Message);
     }
 
     var forecast = Enumerable.Range(1, 5).Select(index =>
